@@ -5,17 +5,21 @@
 - 开单冻结三帧、首尾帧不可开单
 - 交件通过（含别处改动后仍通过）、不通过的各种情形、只认第一张有效 PNG、重送幂等
 - 替换与结论同事务、重启后留档可核对
+- 配音交付包：整包/底版增量包、清单帧序与去重、失败不落库、重下与重启后逐字节一致
 """
+import hashlib
 import io
 import os
 import struct
 import tempfile
 import unittest
+import zipfile
 import zlib
 
 from werkzeug.datastructures import MultiDict
 
 from app import create_app
+from app.packages import parse_manifest_hashes
 
 PNG_SIG = b"\x89PNG\r\n\x1a\n"
 
@@ -64,6 +68,18 @@ def frame_hashes(client, shot_id):
 def frame_ids(client, shot_id):
     data = client.get(f"/shots/{shot_id}.json").get_json()
     return [f["id"] for f in data["frames"]]
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def read_zip(zip_bytes):
+    """返回 (清单文本, {条目名: PNG 字节})，PNG 条目保持 ZIP 内次序。"""
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+        manifest = zf.read("manifest.txt").decode("utf-8")
+        pngs = {n: zf.read(n) for n in zf.namelist() if n.endswith(".png")}
+    return manifest, pngs
 
 
 class ReshootTestCase(unittest.TestCase):
@@ -452,6 +468,148 @@ class ReshootTestCase(unittest.TestCase):
         self.assertEqual(len({r["new_sha256"] for r in results}), 1)
         replayed = [r for r in results if r["replayed"]]
         self.assertEqual(len(replayed), 1)
+
+    # ---------- 配音交付包 ----------
+
+    def make_package(self, shot_id, base=""):
+        return self.client.post(
+            f"/shots/{shot_id}/packages",
+            data={"base_package_id": base},
+            follow_redirects=True,
+        )
+
+    def download_package(self, package_id, client=None):
+        rv = (client or self.client).get(f"/packages/{package_id}/download")
+        self.assertEqual(rv.status_code, 200)
+        self.assertEqual(rv.headers["Content-Type"], "application/zip")
+        return rv.data
+
+    def test_21_full_package_manifest_and_dedup(self):
+        """整包：清单按序列出每帧 SHA-256（同图重复列），相同内容只装一份。"""
+        shot_id, images = self.seed_shot(3)
+        # 再传一张与第 2 帧完全相同的图 → 4 帧、3 张独特图
+        upload(self.client, f"/shots/{shot_id}/frames", images[1])
+        rv = self.make_package(shot_id)
+        self.assertIn("交付包 #1 已生成", rv.get_data(as_text=True))
+        self.assertIn("整包", rv.get_data(as_text=True))
+
+        manifest, pngs = read_zip(self.download_package(1))
+        self.assertIn("包号: 1", manifest)
+        self.assertIn("底版包号: 无", manifest)
+        self.assertIn("帧数: 4", manifest)
+        self.assertIn("随包图片: 3", manifest)
+        expected = [sha(images[0]), sha(images[1]), sha(images[2]), sha(images[1])]
+        # 同一张图出现几次就列几次
+        self.assertEqual(parse_manifest_hashes(manifest), expected)
+        # 相同内容只放一份，按 SHA-256 命名
+        self.assertEqual(sorted(pngs), sorted({h + ".png" for h in expected}))
+        self.assertEqual(pngs[sha(images[0]) + ".png"], images[0])
+        self.assertEqual(pngs[sha(images[1]) + ".png"], images[1])
+        self.assertEqual(pngs[sha(images[2]) + ".png"], images[2])
+
+    def test_22_incremental_package_after_reorder_and_swap(self):
+        """调序换图后的增量包：清单写底版包号、列全帧序，只带底版没有的图。"""
+        shot_id, images = self.seed_shot(3)  # A B C
+        self.make_package(shot_id)  # 包 #1：整包 [A, B, C]
+
+        # 剪辑员调序换图：删 B，新图 D 插到第 2 帧，再整体调序为 [C, D, A]
+        ids = frame_ids(self.client, shot_id)
+        self.client.post(f"/frames/{ids[1]}/delete")
+        new_png = make_png((123, 45, 67))
+        upload(self.client, f"/shots/{shot_id}/frames", new_png,
+               extra={"position": "1"})
+        ids = frame_ids(self.client, shot_id)
+        moved = [ids[2], ids[1], ids[0]]
+        self.client.post(
+            f"/shots/{shot_id}/reorder",
+            data=MultiDict([("order", str(i)) for i in moved]),
+        )
+        self.assertEqual(frame_hashes(self.client, shot_id),
+                         [sha(images[2]), sha(new_png), sha(images[0])])
+
+        rv = self.make_package(shot_id, base="1")
+        text = rv.get_data(as_text=True)
+        self.assertIn("交付包 #2 已生成", text)
+        self.assertIn("底版 #1", text)
+
+        manifest, pngs = read_zip(self.download_package(2))
+        self.assertIn("底版包号: 1", manifest)
+        self.assertIn("帧数: 3", manifest)
+        self.assertIn("随包图片: 1", manifest)
+        # 清单仍是完整帧序（调序换图后的），不是只列新图
+        self.assertEqual(parse_manifest_hashes(manifest),
+                         [sha(images[2]), sha(new_png), sha(images[0])])
+        # 底版清单已有的 A、C 不装包，只带新图 D
+        self.assertEqual(list(pngs), [sha(new_png) + ".png"])
+        self.assertEqual(pngs[sha(new_png) + ".png"], new_png)
+
+    def test_23_base_must_be_successful_package_of_same_shot(self):
+        shot1, _ = self.seed_shot(2)
+        shot2, _ = self.seed_shot(2)
+        self.make_package(shot1)  # 包 #1 属于 shot1
+
+        rv = self.make_package(shot2, base="1")
+        self.assertIn("不能作本镜头的底版", rv.get_data(as_text=True))
+        rv = self.make_package(shot2, base="9999")
+        self.assertIn("不存在", rv.get_data(as_text=True))
+        rv = self.make_package(shot2, base="abc")
+        self.assertIn("底版包号无效", rv.get_data(as_text=True))
+
+        # 失败不落库：shot2 页面仍无包，成功的第一个包拿到下一个包号 #2
+        page = self.client.get(f"/shots/{shot2}").get_data(as_text=True)
+        self.assertIn("暂无交付包", page)
+        rv = self.make_package(shot2)
+        self.assertIn("交付包 #2 已生成", rv.get_data(as_text=True))
+        self.assertEqual(self.client.get("/packages/9999/download").status_code, 404)
+
+    def test_24_empty_strip_cannot_package(self):
+        shot_id = self.create_shot()
+        rv = self.make_package(shot_id)
+        self.assertIn("帧条为空", rv.get_data(as_text=True))
+        page = self.client.get(f"/shots/{shot_id}").get_data(as_text=True)
+        self.assertIn("暂无交付包", page)
+        self.assertNotIn("/packages/", page)
+
+    def test_25_redownload_identical_after_edits_and_restart(self):
+        """镜头再改 + 服务重启后，按包号重下的 ZIP 与发出时逐字节相同。"""
+        shot_id, images = self.seed_shot(3)
+        self.make_package(shot_id)
+        first = self.download_package(1)
+
+        # 镜头再改：删帧、传新帧、整体调序
+        ids = frame_ids(self.client, shot_id)
+        self.client.post(f"/frames/{ids[0]}/delete")
+        upload(self.client, f"/shots/{shot_id}/frames", make_png((1, 2, 3)))
+        ids = frame_ids(self.client, shot_id)
+        self.client.post(
+            f"/shots/{shot_id}/reorder",
+            data=MultiDict([("order", str(i)) for i in [ids[-1]] + ids[:-1]]),
+        )
+        self.assertNotEqual(frame_hashes(self.client, shot_id),
+                            [sha(i) for i in images])
+
+        # 服务重启（重新 create_app 指向同一 db 文件）
+        app2 = create_app({"TESTING": True, "DB_PATH": self.db_path})
+        client2 = app2.test_client()
+        again = self.download_package(1, client=client2)
+        self.assertEqual(again, first)
+        # 清单与 PNG 仍是发出时那份帧条的内容
+        manifest, pngs = read_zip(again)
+        self.assertEqual(parse_manifest_hashes(manifest), [sha(i) for i in images])
+        self.assertEqual(sorted(pngs), sorted({sha(i) + ".png" for i in images}))
+
+    def test_26_shot_page_lists_packages_with_download_links(self):
+        shot_id, _ = self.seed_shot(2)
+        self.make_package(shot_id)
+        self.make_package(shot_id, base="1")
+        page = self.client.get(f"/shots/{shot_id}").get_data(as_text=True)
+        self.assertIn("/packages/1/download", page)
+        self.assertIn("/packages/2/download", page)
+        self.assertIn("无（整包）", page)  # 包 #1 无底版
+        # 底版下拉只列本镜头的包
+        self.assertIn('value="1"', page)
+        # 增量包行显示底版 #1
+        self.assertIn("#1", page)
 
 
 if __name__ == "__main__":

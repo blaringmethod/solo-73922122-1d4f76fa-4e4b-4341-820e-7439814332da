@@ -2,14 +2,17 @@
 
 窗口 A = 剪辑员（帧条插帧/删帧/调序，含上传期间照常编辑）
 窗口 B = 摄影师（开单、交件、重送）
+交付 = 配音交付包（首包整包 → 调序换图后的底版增量包 → 按包号重下）
 
 用法：
     python scripts/live_walkthrough.py [base_url]
 默认 http://127.0.0.1:8000
 """
 import io
+import re
 import struct
 import sys
+import zipfile
 import zlib
 import hashlib
 
@@ -105,6 +108,28 @@ def check(label, cond, detail=""):
 
 
 check.failed = 0
+
+
+def unzip_package(zip_bytes):
+    """返回 (清单文本, {条目名: PNG 字节})。"""
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+        manifest = zf.read("manifest.txt").decode("utf-8")
+        pngs = {n: zf.read(n) for n in zf.namelist() if n.endswith(".png")}
+    return manifest, pngs
+
+
+def manifest_hashes(manifest_text):
+    """清单“帧序”段里按顺序的 SHA-256 列表（与 app/packages.py 的解析对应）。"""
+    lines = manifest_text.splitlines()
+    for i, line in enumerate(lines):
+        if line.startswith("帧序"):
+            return [ln.strip() for ln in lines[i + 1:] if ln.strip()]
+    raise AssertionError("清单缺少帧序段")
+
+
+def package_ids_on_page(client, shot_id):
+    html = client.get(f"/shots/{shot_id}").read().decode()
+    return [int(x) for x in re.findall(r"/packages/(\d+)/download", html)]
 
 
 def main(base):
@@ -224,6 +249,55 @@ def main(base):
                                  make_png((6, 6, 6)), accept_json=True)
     verdict5 = json.loads(resp.read())
     check("随后交有效 PNG 仍被受理并出结论", verdict5["status"] in ("matched", "mismatch"))
+
+    print("== 场景 8：配音交付包 —— 在镜头页发首包（无底版，整包） ==")
+    editor.post_form(f"/shots/{shot_id}/packages", {"base_package_id": ""})
+    pkg1 = max(package_ids_on_page(editor, shot_id))
+    zip1 = editor.get(f"/packages/{pkg1}/download").read()
+    manifest1, pngs1 = unzip_package(zip1)
+    strip1 = [f["sha256"] for f in editor.shot_json(shot_id)["frames"]]
+    check("首包清单写明无底版", "底版包号: 无" in manifest1)
+    check("首包清单帧序 = 当前帧条（逐帧 SHA-256）", manifest_hashes(manifest1) == strip1)
+    check("首包带齐全部用图（按 SHA-256 命名、去重）",
+          sorted(pngs1) == sorted({h + ".png" for h in strip1}))
+
+    print("== 场景 9：调序换图后 —— 以首包为底版发增量包 ==")
+    ids = [f["id"] for f in editor.shot_json(shot_id)["frames"]]
+    editor.post_form(f"/frames/{ids[1]}/delete", {})                        # 删一帧
+    new_png2 = make_png((201, 202, 203))
+    editor.post_png(f"/shots/{shot_id}/frames", new_png2)                   # 换入新图
+    ids = [f["id"] for f in editor.shot_json(shot_id)["frames"]]
+    moved = [ids[-1]] + ids[:-1]                                            # 末帧挪到最前
+    body = urllib.parse.urlencode([("order", str(i)) for i in moved]).encode()
+    req = urllib.request.Request(base + f"/shots/{shot_id}/reorder", data=body,
+                                 headers={"Content-Type": "application/x-www-form-urlencoded",
+                                          "Cookie": editor.cookie or ""}, method="POST")
+    urllib.request.urlopen(req).read()
+    editor.post_form(f"/shots/{shot_id}/packages", {"base_package_id": str(pkg1)})
+    pkg2 = max(package_ids_on_page(editor, shot_id))
+    check("生成了新的包号", pkg2 > pkg1)
+    zip2 = editor.get(f"/packages/{pkg2}/download").read()
+    manifest2, pngs2 = unzip_package(zip2)
+    strip2 = [f["sha256"] for f in editor.shot_json(shot_id)["frames"]]
+    new_hash2 = hashlib.sha256(new_png2).hexdigest()
+    check("增量包清单写明底版包号", f"底版包号: {pkg1}" in manifest2)
+    check("增量包清单帧序 = 调序换图后的完整帧序", manifest_hashes(manifest2) == strip2)
+    check("增量包只带底版清单没有的图", sorted(pngs2) == [new_hash2 + ".png"])
+    check("增量包内新图字节与上传一致", pngs2[new_hash2 + ".png"] == new_png2)
+
+    print("== 场景 10：按包号重下 —— 与发出时逐字节相同 ==")
+    check("首包重下一致", editor.get(f"/packages/{pkg1}/download").read() == zip1)
+    check("增量包重下一致", editor.get(f"/packages/{pkg2}/download").read() == zip2)
+
+    print("== 场景 11：坏底版与空帧条 —— 失败的包不落库 ==")
+    editor.post_form(f"/shots/{shot_id}/packages", {"base_package_id": "99999"})
+    check("不存在的底版被拒，镜头页包号不变", max(package_ids_on_page(editor, shot_id)) == pkg2)
+    editor.post_form("/shots", {"name": "走查镜头-空"})
+    html = editor.get("/").read().decode()
+    empty_shot = int(html.split('href="/shots/')[1].split('"')[0])
+    resp = editor.post_form(f"/shots/{empty_shot}/packages", {"base_package_id": ""})
+    check("空帧条打包被提示拒绝", "帧条为空" in resp.read().decode())
+    check("空镜头页面无交付包", package_ids_on_page(editor, empty_shot) == [])
 
     print()
     if check.failed:

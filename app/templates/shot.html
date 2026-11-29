@@ -85,6 +85,45 @@
   <p class="muted">暂无补拍单。</p>
   {% endif %}
 </section>
+
+<section class="card">
+  <h2>配音交付包</h2>
+  <p class="muted small">
+    配音组手里已有旧版镜头：选一个已发的包作底版，新包只带底版清单里没有的图；
+    清单（ZIP 内 manifest.txt）写明底版包号，并按顺序列出每一帧 PNG 的 SHA-256。
+    不选底版则带齐全部用图。
+  </p>
+  <form method="post" action="{{ url_for('packages.create_package', shot_id=shot.id) }}" class="inline-form">
+    <select name="base_package_id">
+      <option value="">无底版（整包：带齐全部用图）</option>
+      {% for p in packages %}
+      <option value="{{ p.id }}">以包 #{{ p.id }} 为底版（{{ p.created_at }} · {{ p.frame_count }} 帧）</option>
+      {% endfor %}
+    </select>
+    <button type="submit" {% if not frames %}disabled{% endif %}>生成交付包 ZIP</button>
+  </form>
+  {% if packages %}
+  <table>
+    <thead><tr><th>包号</th><th>底版</th><th>帧数</th><th>随包图片</th><th>大小</th><th>生成时间</th><th>ZIP SHA-256</th><th></th></tr></thead>
+    <tbody>
+    {% for p in packages %}
+      <tr>
+        <td>#{{ p.id }}</td>
+        <td>{% if p.base_package_id %}#{{ p.base_package_id }}{% else %}<span class="muted">无（整包）</span>{% endif %}</td>
+        <td>{{ p.frame_count }}</td>
+        <td>{{ p.image_count }}</td>
+        <td>{{ (p.zip_bytes / 1024) | round(1) }} KiB</td>
+        <td class="muted">{{ p.created_at }}</td>
+        <td><code class="hash" title="{{ p.zip_sha256 }}">{{ p.zip_sha256[:10] }}…</code></td>
+        <td><a class="btn small" href="{{ url_for('packages.download_package', package_id=p.id) }}">下载 ZIP</a></td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">暂无交付包。打包成功的包才会列在这里，可作底版或按包号重下。</p>
+  {% endif %}
+</section>
 {% endblock %}
 {% block script %}
 <script>

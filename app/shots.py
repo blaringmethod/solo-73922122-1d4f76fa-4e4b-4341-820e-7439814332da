@@ -76,11 +76,18 @@ def shot_detail(shot_id):
     orders = db.execute(
         "SELECT * FROM reshoot_order WHERE shot_id=? ORDER BY id DESC", (shot_id,)
     ).fetchall()
+    packages = db.execute(
+        "SELECT id, base_package_id, frame_count, image_count, zip_sha256, "
+        "created_at, length(zip_blob) AS zip_bytes "
+        "FROM delivery_package WHERE shot_id=? ORDER BY id DESC",
+        (shot_id,),
+    ).fetchall()
     return render_template(
         "shot.html",
         shot=shot,
         frames=frames,
         orders=orders,
+        packages=packages,
         max_frames=current_app.config["MAX_FRAMES_PER_SHOT"],
     )
 

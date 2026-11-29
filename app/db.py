@@ -55,6 +55,19 @@ SCHEMA = [
         sha256    TEXT NOT NULL
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS delivery_package (
+        id              INTEGER PRIMARY KEY AUTOINCREMENT,
+        shot_id         INTEGER NOT NULL REFERENCES shot(id),
+        base_package_id INTEGER REFERENCES delivery_package(id),
+        frame_count     INTEGER NOT NULL,
+        image_count     INTEGER NOT NULL,
+        zip_blob        BLOB NOT NULL,
+        zip_sha256      TEXT NOT NULL,
+        created_at      TEXT NOT NULL DEFAULT (datetime('now'))
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_package_shot ON delivery_package(shot_id, id)",
 ]
 
 
